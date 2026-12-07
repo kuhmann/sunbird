@@ -7,10 +7,27 @@ use std::{
       OsString,
       c_void,
    },
-   fs,
-   os::windows::ffi::{
-      OsStrExt as _,
-      OsStringExt as _,
+   fs::{
+      self,
+      File,
+      OpenOptions,
+   },
+   io::{
+      self,
+      Read as _,
+      Seek as _,
+      SeekFrom,
+      Write as _,
+   },
+   os::windows::{
+      ffi::{
+         OsStrExt as _,
+         OsStringExt as _,
+      },
+      fs::{
+         MetadataExt as _,
+         OpenOptionsExt as _,
+      },
    },
    path::{
       Path,
@@ -43,6 +60,7 @@ const FOLDER_DESKTOP: Guid = Guid::new(0xB4BF_CC3A_DB2C_424C_B029_7FE9_9A87_C641
 const SHELL_LINK: Guid = Guid::new(0x0002_1401_0000_0000_C000_0000_0000_0046);
 const ISHELL_LINK_W: Guid = Guid::new(0x0002_14F9_0000_0000_C000_0000_0000_0046);
 const IPERSIST_FILE: Guid = Guid::new(0x0000_010B_0000_0000_C000_0000_0000_0046);
+const IPERSIST_STREAM: Guid = Guid::new(0x0000_0109_0000_0000_C000_0000_0000_0046);
 const IPROPERTY_STORE: Guid = Guid::new(0x886D_8EEB_8CF2_4446_8D02_CDBA_1DBD_CF99);
 
 const APP_USER_MODEL_ID: PropertyKey = PropertyKey {
@@ -53,9 +71,11 @@ const PHOENIX_APP_ID: &str = "com.discord.libdiscord";
 
 const APARTMENT_THREADED: u32 = 2;
 const INPROC_SERVER: u32 = 1;
-const READ_WRITE: u32 = 2;
 const VT_EMPTY: u16 = 0;
 const VT_LPWSTR: u16 = 31;
+const FILE_SHARE_DELETE: u32 = 4;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const MAX_SHORTCUT_BYTES: u32 = 1024 * 1024;
 
 type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
 
@@ -85,9 +105,16 @@ struct ShellLink {
 /// `IPersistFile`'s vtable up to `Save`.
 #[repr(C)]
 struct PersistFile {
-   _unknown: [usize; 5],
+   _persist: [usize; 5],
    load:     unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32,
    save:     unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
+}
+
+#[repr(C)]
+struct PersistStream {
+   _persist: [usize; 5],
+   load:     unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+   save:     unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> i32,
 }
 
 #[repr(C)]
@@ -112,9 +139,12 @@ struct PropertyStore {
    commit:    unsafe extern "system" fn(*mut c_void) -> i32,
 }
 
-#[link(name = "kernel32")]
+#[link(name = "shlwapi")]
 unsafe extern "system" {
-   fn OutputDebugStringW(message: *const u16);
+   fn SHCreateMemStream(data: *const u8, length: u32) -> *mut c_void;
+   fn IStream_Size(stream: *mut c_void, length: *mut u64) -> i32;
+   fn IStream_Reset(stream: *mut c_void) -> i32;
+   fn IStream_Read(stream: *mut c_void, data: *mut u8, length: u32) -> i32;
 }
 
 #[link(name = "ole32")]
@@ -180,13 +210,22 @@ fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
    text.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn warn(operation: &str, shortcut: &Path, err: &misstep::Report) {
-   let message = wide(format!(
-      "Sunbird warning: could not {operation} for {}: {err}\n",
-      shortcut.display(),
-   ));
-   // SAFETY: the NUL-terminated message stays live for the call.
-   unsafe { OutputDebugStringW(message.as_ptr()) };
+fn log_warning(log: &Path, operation: &str, path: &Path, err: &misstep::Report) -> io::Result<()> {
+   const LIMIT: usize = 16 * 1024;
+   let mut message = format!("Could not {operation} for {}: {err}", path.display());
+   message.truncate(message.floor_char_boundary(LIMIT - 1));
+   message.push('\n');
+   let mut log = OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .write(true)
+      .share_mode(0)
+      .open(log)?;
+   if log.seek(SeekFrom::End(0))?.saturating_add(message.len() as u64) > LIMIT as u64 {
+      log.set_len(0)?;
+      log.rewind()?;
+   }
+   log.write_all(message.as_bytes())
 }
 
 /// A known folder's path, which follows a OneDrive-redirected desktop.
@@ -269,6 +308,39 @@ fn save(file: &Com, shortcut: &[u16]) -> misstep::Result<()> {
    )
 }
 
+fn memory_stream(bytes: &[u8]) -> misstep::Result<Com> {
+   let length = u32::try_from(bytes.len())?;
+   let data = if bytes.is_empty() { ptr::null() } else { bytes.as_ptr() };
+   // SAFETY: SHCreateMemStream copies the supplied bytes before returning.
+   let stream = unsafe { SHCreateMemStream(data, length) };
+   if stream.is_null() {
+      misstep::bail!("SHCreateMemStream failed");
+   }
+   Ok(Com(stream))
+}
+
+fn stream_bytes(stream: &Com) -> misstep::Result<Vec<u8>> {
+   let mut length = 0;
+   // SAFETY: stream holds a live IStream and length is a writable ULARGE_INTEGER.
+   check(unsafe { IStream_Size(stream.0, &raw mut length) }, "IStream_Size")?;
+   if length == 0 {
+      misstep::bail!("the updated shortcut is empty");
+   }
+   if length > u64::from(MAX_SHORTCUT_BYTES) {
+      misstep::bail!("the updated shortcut exceeds the size limit");
+   }
+   let mut bytes = vec![0; usize::try_from(length)?];
+   // SAFETY: the stream is live and the buffer has exactly length bytes.
+   unsafe {
+      check(IStream_Reset(stream.0), "IStream_Reset")?;
+      check(
+         IStream_Read(stream.0, bytes.as_mut_ptr(), u32::try_from(length)?),
+         "IStream_Read",
+      )?;
+   }
+   Ok(bytes)
+}
+
 fn create(
    shortcut: &Path,
    target: &Path,
@@ -294,28 +366,54 @@ fn create(
          "SetIconLocation",
       )?;
    }
-   if group_with_phoenix && let Err(err) = set_app_id(&link) {
-      warn("set the taskbar app ID", shortcut, &err);
-   }
-   save(&link.query(&IPERSIST_FILE)?, &wide(shortcut))
+   let identity = if group_with_phoenix { set_app_id(&link).map(|_| ()) } else { Ok(()) };
+   save(&link.query(&IPERSIST_FILE)?, &wide(shortcut))?;
+   identity
+}
+
+fn rewrite(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+   file.rewind()?;
+   file.write_all(bytes)?;
+   file.set_len(bytes.len() as u64)?;
+   file.sync_all()
 }
 
 /// Adds the identity to an existing standard shortcut, preserving its other properties.
 fn update(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
    const BUFFER_LENGTH: u16 = 32768;
+   // A rename or delete can go ahead while this handle still refers to the
+   // original file. Denying write sharing keeps its contents stable.
+   let opened = OpenOptions::new()
+      .read(true)
+      .write(true)
+      .share_mode(FILE_SHARE_DELETE)
+      .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+      .open(shortcut);
+   let mut file = match opened {
+      Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+      other => other?,
+   };
+   if file.metadata()?.file_type().is_symlink() {
+      return Ok(());
+   }
+   let mut original = Vec::new();
+   (&mut file)
+      .take(u64::from(MAX_SHORTCUT_BYTES) + 1)
+      .read_to_end(&mut original)?;
+   if original.len() > MAX_SHORTCUT_BYTES as usize {
+      misstep::bail!("the shortcut exceeds the size limit");
+   }
+   let input = memory_stream(&original)?;
    let link = shell_link()?;
-   let file = link.query(&IPERSIST_FILE)?;
-   let shortcut = wide(shortcut);
+   let persist = link.query(&IPERSIST_STREAM)?;
+   let stream = persist.vtable::<PersistStream>();
    let shell = link.vtable::<ShellLink>();
    let mut path = vec![0; usize::from(BUFFER_LENGTH)];
    let mut args = vec![0; usize::from(BUFFER_LENGTH)];
    let length = i32::from(BUFFER_LENGTH);
-   // SAFETY: the interfaces are live and both output buffers match the supplied lengths.
+   // SAFETY: both COM objects are live and both output buffers match the supplied lengths.
    unsafe {
-      check(
-         (file.vtable::<PersistFile>().load)(file.0, shortcut.as_ptr(), READ_WRITE),
-         "Load",
-      )?;
+      check((stream.load)(persist.0, input.0), "Load shortcut stream")?;
       check(
          (shell.get_path)(link.0, path.as_mut_ptr(), length, ptr::null_mut(), 0),
          "GetPath",
@@ -324,7 +422,18 @@ fn update(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
    }
    let path = OsString::from_wide(path.split(|&unit| unit == 0).next().unwrap_or_default());
    if args[0] == 0 && launcher.as_os_str().eq_ignore_ascii_case(&path) && set_app_id(&link)? {
-      save(&file, &shortcut)?;
+      let output = memory_stream(&[])?;
+      // SAFETY: persist and output hold live IPersistStream and IStream interfaces.
+      check(unsafe { (stream.save)(persist.0, output.0, 0) }, "Save shortcut stream")?;
+      let bytes = stream_bytes(&output)?;
+      if let Err(write) = rewrite(&mut file, &bytes) {
+         if let Err(restore) = rewrite(&mut file, &original) {
+            misstep::bail!(
+               "writing the shortcut failed ({write}), and restoring it failed ({restore})"
+            );
+         }
+         return Err(write.into());
+      }
    }
    Ok(())
 }
@@ -336,14 +445,48 @@ pub enum Action {
    Remove,
 }
 
+/// Installs shortcuts on a fresh copy and retries incomplete migrations on later starts.
+/// Only installation creates missing shortcuts. Shortcut failures never stop Discord starting.
+pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
+   let log = launcher.with_file_name("shortcut-warnings.log");
+   let marker = launcher.with_file_name("shortcut-app-id-v1");
+   let result = (|| -> misstep::Result<()> {
+      let metadata = launcher.metadata()?;
+      let stamp = format!(
+         "{}:{}:{}\n",
+         metadata.creation_time(),
+         metadata.last_write_time(),
+         metadata.len(),
+      );
+      if copied {
+         if let Err(err) = fs::remove_file(&marker)
+            && err.kind() != io::ErrorKind::NotFound
+         {
+            let _ = log_warning(&log, "clear the shortcut migration marker", &marker, &err.into());
+         }
+      } else if fs::read(&marker).is_ok_and(|recorded| recorded == stamp.as_bytes()) {
+         return Ok(());
+      }
+      let action = if copied { Action::Install } else { Action::Update };
+      if sync(local, launcher, action)? {
+         fs::write(&marker, stamp)?;
+      }
+      Ok(())
+   })();
+   if let Err(err) = result {
+      let _ = log_warning(&log, "sync shortcuts", launcher, &err);
+   }
+}
+
 /// The Start Menu and Desktop shortcuts, and a Start Menu one for access gate
 /// only, for when the runtime crashes on a Discord build it doesn't know yet.
-pub fn sync(local: &Path, launcher: &Path, action: Action) -> misstep::Result<()> {
+pub fn sync(local: &Path, launcher: &Path, action: Action) -> misstep::Result<bool> {
    let programs = known_folder(&FOLDER_PROGRAMS)?;
    let desktop = known_folder(&FOLDER_DESKTOP)?;
    let app = local.join(r"DiscordPhoenix\app");
    let icon = crate::discord::client(&app).unwrap_or_else(|| app.join("Discord.exe"));
-   sync_links(&programs, &desktop, launcher, &icon, action)
+   let log = launcher.with_file_name("shortcut-warnings.log");
+   sync_links(&programs, &desktop, launcher, &icon, &log, action)
 }
 
 fn sync_links(
@@ -351,8 +494,9 @@ fn sync_links(
    desktop: &Path,
    launcher: &Path,
    icon: &Path,
+   log: &Path,
    action: Action,
-) -> misstep::Result<()> {
+) -> misstep::Result<bool> {
    let links = [
       (programs.join("Sunbird.lnk"), "", "Discord with Sunbird"),
       (desktop.join("Sunbird.lnk"), "", "Discord with Sunbird"),
@@ -366,7 +510,7 @@ fn sync_links(
       for (lnk, ..) in &links {
          let _ = fs::remove_file(lnk);
       }
-      return Ok(());
+      return Ok(true);
    }
    // SAFETY: the launcher's only thread, which never initializes COM another
    // way. It stays initialized until the process exits.
@@ -374,16 +518,25 @@ fn sync_links(
       unsafe { CoInitializeEx(ptr::null_mut(), APARTMENT_THREADED) },
       "CoInitializeEx",
    )?;
+   let mut complete = true;
    for (lnk, args, description) in &links {
-      if lnk.exists() {
-         if args.is_empty() && let Err(err) = update(lnk, launcher) {
-            warn("migrate the shortcut", lnk, &err);
-         }
-      } else if matches!(action, Action::Install) {
-         create(lnk, launcher, args, description, icon)?;
+      let create_missing = if matches!(action, Action::Install) {
+         lnk.try_exists().map(|exists| !exists)
+      } else {
+         Ok(false)
+      };
+      let result = match create_missing {
+         Ok(true) => create(lnk, launcher, args, description, icon),
+         Ok(false) if args.is_empty() => update(lnk, launcher),
+         Ok(false) => Ok(()),
+         Err(err) => Err(err.into()),
+      };
+      if let Err(err) = result {
+         complete = false;
+         let _ = log_warning(log, "sync the shortcut", lnk, &err);
       }
    }
-   Ok(())
+   Ok(complete)
 }
 
 #[cfg(test)]
@@ -451,9 +604,11 @@ mod tests {
       let menu_link = programs.join("Sunbird.lnk");
       let desktop_link = desktop.join("Sunbird.lnk");
       let fallback = programs.join("Sunbird (access gate only).lnk");
+      let log = root.join("shortcut-warnings.log");
       let expected = Some(OsString::from(PHOENIX_APP_ID));
 
-      sync_links(&programs, &desktop, &launcher, &launcher, Action::Install).unwrap();
+      let installed = sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Install);
+      assert!(installed.unwrap());
       assert_eq!(app_id(&menu_link), expected);
       assert_eq!(app_id(&desktop_link), expected);
       let link = open(&fallback);
@@ -469,7 +624,7 @@ mod tests {
 
       fs::remove_file(&desktop_link).unwrap();
       create(&desktop_link, &launcher, "--custom", "Custom shortcut", &launcher).unwrap();
-      sync_links(&programs, &desktop, &launcher, &launcher, Action::Update).unwrap();
+      assert!(sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Update).unwrap());
       assert_eq!(app_id(&desktop_link), None);
 
       // Simulate an old installer link and a desktop shortcut the user deleted.
@@ -485,12 +640,18 @@ mod tests {
       save(&link.query(&IPERSIST_FILE).unwrap(), &wide(&menu_link)).unwrap();
       drop(link);
       assert_eq!(app_id(&menu_link), None);
-      sync_links(&programs, &desktop, &launcher, &launcher, Action::Update).unwrap();
+      let locked = OpenOptions::new().read(true).share_mode(0).open(&menu_link).unwrap();
+      let failed = sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Update);
+      assert!(!failed.unwrap());
+      assert!(fs::read_to_string(&log).unwrap().contains("Sunbird.lnk"));
+      drop(locked);
+      assert!(sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Update).unwrap());
       assert_eq!(app_id(&menu_link), expected);
       assert!(!desktop_link.exists());
       assert_eq!(app_id(&fallback), None);
 
-      sync_links(&programs, &desktop, &launcher, &launcher, Action::Remove).unwrap();
+      assert!(sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Remove).unwrap());
+      fs::remove_file(log).unwrap();
       fs::remove_dir(programs).unwrap();
       fs::remove_dir(desktop).unwrap();
       fs::remove_dir(root).unwrap();

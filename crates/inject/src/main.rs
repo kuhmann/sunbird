@@ -807,16 +807,7 @@ mod windows {
             format!("Sunbird couldn't install itself into {}.", home.display())
          })?;
       }
-      // An update can repair existing shortcuts without recreating a deleted one.
-      // Shortcut errors never prevent Discord from starting.
-      if copied || self_updated {
-         let action = if copied {
-            crate::shortcuts::Action::Install
-         } else {
-            crate::shortcuts::Action::Update
-         };
-         let _ = crate::shortcuts::sync(local, &launcher, action);
-      }
+      crate::shortcuts::ensure(local, &launcher, copied);
       let dll = home.join("phoenix.dll");
       let auto = auto_update(local);
       let installed = fs::read_to_string(home.join("version.txt")).unwrap_or_default();
