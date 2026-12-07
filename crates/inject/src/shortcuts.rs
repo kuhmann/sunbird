@@ -584,13 +584,26 @@ pub enum Action {
 }
 
 /// Installs shortcuts on a fresh copy and retries incomplete migrations on later starts.
-/// Only installation creates missing shortcuts. Shortcut failures never stop Discord starting.
+/// Only installation creates missing shortcuts, and an installation that does not
+/// finish runs again on later starts. Shortcut failures never stop Discord starting.
 pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
+   match shortcut_folders() {
+      Ok((programs, desktop)) => ensure_in(local, launcher, &programs, &desktop, copied),
+      Err(err) => {
+         let log = launcher.with_file_name("shortcut-warnings.log");
+         let _ = log_warning(&log, "find the shortcut folders", launcher, &err);
+      },
+   }
+}
+
+fn ensure_in(local: &Path, launcher: &Path, programs: &Path, desktop: &Path, copied: bool) {
    let log = launcher.with_file_name("shortcut-warnings.log");
    let marker = launcher.with_file_name("shortcut-app-id-v1");
+   let pending = launcher.with_file_name("shortcut-install-pending");
+   if copied && let Err(err) = fs::write(&pending, b"") {
+      let _ = log_warning(&log, "record the pending shortcut install", &pending, &err.into());
+   }
    let result = (|| -> misstep::Result<()> {
-      let programs = known_folder(&FOLDER_PROGRAMS)?;
-      let desktop = known_folder(&FOLDER_DESKTOP)?;
       let metadata = launcher.metadata()?;
       // The folders are part of the stamp, so a Start Menu or Desktop that Windows
       // redirects later is scanned again.
@@ -600,21 +613,24 @@ pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
          metadata.last_write_time(),
          metadata.len(),
       );
-      if copied {
-         if let Err(err) = fs::remove_file(&marker)
-            && err.kind() != io::ErrorKind::NotFound
-         {
-            let _ = log_warning(&log, "clear the shortcut migration marker", &marker, &err.into());
-         }
-      } else if fs::read(&marker).is_ok_and(|recorded| recorded == stamp.as_bytes())
+      // A busy lock or a failed shortcut leaves the pending install in place.
+      let install = copied || pending.exists();
+      if !install
+         && fs::read(&marker).is_ok_and(|recorded| recorded == stamp.as_bytes())
          // A record from an interrupted write is settled even when the folders
          // match the marker again.
          && !(0..LINK_COUNT).any(|slot| launcher.with_file_name(record_name(slot)).exists())
       {
          return Ok(());
       }
-      let action = if copied { Action::Install } else { Action::Update };
-      if sync_folders(local, launcher, &programs, &desktop, action)? {
+      let action = if install { Action::Install } else { Action::Update };
+      if sync_folders(local, launcher, programs, desktop, action)? {
+         if install
+            && let Err(err) = fs::remove_file(&pending)
+            && err.kind() != io::ErrorKind::NotFound
+         {
+            return Err(err.into());
+         }
          fs::write(&marker, stamp)?;
       }
       Ok(())
@@ -629,9 +645,13 @@ pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
 /// Returns `false` when a shortcut could not be handled; the log beside the
 /// launcher says which.
 pub fn sync(local: &Path, launcher: &Path, action: Action) -> misstep::Result<bool> {
-   let programs = known_folder(&FOLDER_PROGRAMS)?;
-   let desktop = known_folder(&FOLDER_DESKTOP)?;
+   let (programs, desktop) = shortcut_folders()?;
    sync_folders(local, launcher, &programs, &desktop, action)
+}
+
+/// The Start Menu's Programs folder and the Desktop.
+fn shortcut_folders() -> misstep::Result<(PathBuf, PathBuf)> {
+   Ok((known_folder(&FOLDER_PROGRAMS)?, known_folder(&FOLDER_DESKTOP)?))
 }
 
 fn sync_folders(
@@ -675,9 +695,13 @@ fn sync_links(
       .write(true)
       .share_mode(0)
       .open(state.join("shortcut-sync.lock"));
+   let remove = matches!(action, Action::Remove);
    let _lock = match lock {
       Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => return Ok(false),
-      other => other?,
+      // Uninstalling still removes the shortcuts after Sunbird's folder is
+      // gone, which also leaves no record to settle.
+      Err(err) if remove && err.kind() == io::ErrorKind::NotFound => None,
+      other => Some(other?),
    };
    let log = state.join("shortcut-warnings.log");
    let links: [(PathBuf, &str, &str); LINK_COUNT] = [
@@ -689,7 +713,6 @@ fn sync_links(
          "Discord past the access gate, without plugins",
       ),
    ];
-   let remove = matches!(action, Action::Remove);
    if !remove {
       // SAFETY: the launcher's only thread, which never initializes COM another
       // way. It stays initialized until the process exits.
@@ -954,6 +977,54 @@ mod tests {
       fs::remove_file(moved).unwrap();
       fs::remove_file(lock).unwrap();
       fs::remove_file(plain).unwrap();
+      fs::remove_dir(programs).unwrap();
+      fs::remove_dir(desktop).unwrap();
+      fs::remove_dir(root).unwrap();
+   }
+
+   #[test]
+   fn resumes_a_deferred_install() {
+      let (root, programs, desktop) = folders("install");
+      let launcher = root.join("sunbird.exe");
+      fs::copy(std::env::current_exe().unwrap(), &launcher).unwrap();
+      let menu_link = programs.join("Sunbird.lnk");
+      let desktop_link = desktop.join("Sunbird.lnk");
+      let pending = root.join("shortcut-install-pending");
+      let marker = root.join("shortcut-app-id-v1");
+      let lock = root.join("shortcut-sync.lock");
+
+      // Another launcher holds the lock, so the fresh install has to wait.
+      let held = OpenOptions::new()
+         .create(true)
+         .truncate(false)
+         .write(true)
+         .share_mode(0)
+         .open(&lock)
+         .unwrap();
+      ensure_in(&root, &launcher, &programs, &desktop, true);
+      assert!(!menu_link.exists());
+      assert!(pending.exists());
+      drop(held);
+
+      // An ordinary start finishes it, and the next one finds nothing to do.
+      ensure_in(&root, &launcher, &programs, &desktop, false);
+      assert!(menu_link.exists());
+      assert!(desktop_link.exists());
+      assert!(!pending.exists());
+      assert!(marker.exists());
+      fs::remove_file(&desktop_link).unwrap();
+      ensure_in(&root, &launcher, &programs, &desktop, false);
+      assert!(!desktop_link.exists());
+
+      // Uninstalling still removes the shortcuts after Sunbird's folder is gone.
+      let gone = root.join("gone");
+      let removed = sync_links(&programs, &desktop, &launcher, &launcher, &gone, Action::Remove);
+      assert!(removed.unwrap());
+      assert!(!menu_link.exists());
+      assert!(!programs.join("Sunbird (access gate only).lnk").exists());
+      fs::remove_file(marker).unwrap();
+      fs::remove_file(lock).unwrap();
+      fs::remove_file(launcher).unwrap();
       fs::remove_dir(programs).unwrap();
       fs::remove_dir(desktop).unwrap();
       fs::remove_dir(root).unwrap();
