@@ -606,7 +606,11 @@ pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
          {
             let _ = log_warning(&log, "clear the shortcut migration marker", &marker, &err.into());
          }
-      } else if fs::read(&marker).is_ok_and(|recorded| recorded == stamp.as_bytes()) {
+      } else if fs::read(&marker).is_ok_and(|recorded| recorded == stamp.as_bytes())
+         // A record from an interrupted write is settled even when the folders
+         // match the marker again.
+         && !(0..LINK_COUNT).any(|slot| launcher.with_file_name(record_name(slot)).exists())
+      {
          return Ok(());
       }
       let action = if copied { Action::Install } else { Action::Update };
@@ -645,7 +649,14 @@ fn sync_folders(
    sync_links(programs, desktop, launcher, &icon, state, action)
 }
 
-/// `state` is the launcher's folder, which holds the warnings log and the recovery records.
+const LINK_COUNT: usize = 3;
+
+fn record_name(slot: usize) -> String {
+   format!("shortcut-recovery-{slot}")
+}
+
+/// `state` is the launcher's folder, which holds the warnings log, the recovery
+/// records and the lock that keeps two launchers from syncing at once.
 fn sync_links(
    programs: &Path,
    desktop: &Path,
@@ -654,8 +665,22 @@ fn sync_links(
    state: &Path,
    action: Action,
 ) -> misstep::Result<bool> {
+   const ERROR_SHARING_VIOLATION: i32 = 32;
+   // Another launcher could otherwise discard a record this one is still
+   // writing. Windows releases the lock when its process exits, even after a
+   // crash. A busy lock leaves the pass incomplete, so a later start retries it.
+   let lock = OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .write(true)
+      .share_mode(0)
+      .open(state.join("shortcut-sync.lock"));
+   let _lock = match lock {
+      Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => return Ok(false),
+      other => other?,
+   };
    let log = state.join("shortcut-warnings.log");
-   let links = [
+   let links: [(PathBuf, &str, &str); LINK_COUNT] = [
       (programs.join("Sunbird.lnk"), "", "Discord with Sunbird"),
       (desktop.join("Sunbird.lnk"), "", "Discord with Sunbird"),
       (
@@ -664,28 +689,22 @@ fn sync_links(
          "Discord past the access gate, without plugins",
       ),
    ];
-   if matches!(action, Action::Remove) {
-      let mut complete = true;
-      for (lnk, ..) in &links {
-         if let Err(err) = fs::remove_file(lnk)
-            && err.kind() != io::ErrorKind::NotFound
-         {
-            complete = false;
-            let _ = log_warning(&log, "remove the shortcut", lnk, &err.into());
-         }
-      }
-      return Ok(complete);
+   let remove = matches!(action, Action::Remove);
+   if !remove {
+      // SAFETY: the launcher's only thread, which never initializes COM another
+      // way. It stays initialized until the process exits.
+      check(
+         unsafe { CoInitializeEx(ptr::null_mut(), APARTMENT_THREADED) },
+         "CoInitializeEx",
+      )?;
    }
-   // SAFETY: the launcher's only thread, which never initializes COM another
-   // way. It stays initialized until the process exits.
-   check(
-      unsafe { CoInitializeEx(ptr::null_mut(), APARTMENT_THREADED) },
-      "CoInitializeEx",
-   )?;
    let mut complete = true;
    for (slot, (lnk, args, description)) in links.iter().enumerate() {
-      // A record that cannot be settled keeps its shortcut untouched until a later start.
-      let record = state.join(format!("shortcut-recovery-{slot}"));
+      // A record that cannot be settled keeps its shortcut untouched until a
+      // later start. Removal settles records too, since uninstalling deletes
+      // them along with the launcher's folder, and a record can name a
+      // shortcut outside the current folders.
+      let record = state.join(record_name(slot));
       let result = recover(&record).and_then(|()| {
          let create_missing = if matches!(action, Action::Install) {
             lnk.try_exists().map(|exists| !exists)
@@ -693,6 +712,10 @@ fn sync_links(
             Ok(false)
          };
          match create_missing {
+            _ if remove => match fs::remove_file(lnk) {
+               Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
+               _ => Ok(()),
+            },
             Ok(true) => create(lnk, launcher, args, description, icon),
             Ok(false) if args.is_empty() => update(lnk, launcher, &record),
             Ok(false) => Ok(()),
@@ -701,7 +724,8 @@ fn sync_links(
       });
       if let Err(err) = result {
          complete = false;
-         let _ = log_warning(&log, "sync the shortcut", lnk, &err);
+         let operation = if remove { "remove the shortcut" } else { "sync the shortcut" };
+         let _ = log_warning(&log, operation, lnk, &err);
       }
    }
    Ok(complete)
@@ -840,6 +864,7 @@ mod tests {
       assert!(run(Action::Remove).unwrap());
       assert!(!menu_link.exists());
       fs::remove_file(log).unwrap();
+      fs::remove_file(root.join("shortcut-sync.lock")).unwrap();
       fs::remove_dir(programs).unwrap();
       fs::remove_dir(desktop).unwrap();
       fs::remove_dir(root).unwrap();
@@ -904,7 +929,30 @@ mod tests {
       assert!(!desktop_link.exists());
       assert!(!desktop_record.exists());
 
+      // A second launcher leaves the shortcuts to the one holding the lock.
+      fs::remove_file(&menu_link).unwrap();
+      fs::copy(&plain, &menu_link).unwrap();
+      let lock = root.join("shortcut-sync.lock");
+      let held = OpenOptions::new().write(true).share_mode(0).open(&lock).unwrap();
+      assert!(!run(Action::Update).unwrap());
+      assert_eq!(app_id(&menu_link), None);
+      drop(held);
+      assert!(run(Action::Update).unwrap());
+      assert_eq!(app_id(&menu_link), expected);
+
+      // Uninstalling settles a record for a shortcut in a folder it no longer scans.
+      let moved = root.join("Moved.lnk");
+      fs::copy(&plain, &moved).unwrap();
+      let mut file = open_shortcut(&moved).unwrap().unwrap();
+      save_recovery(&desktop_record, &moved, &file, &original, b"updated").unwrap();
+      rewrite(&mut file, &original[..original.len() / 2]).unwrap();
+      drop(file);
       assert!(run(Action::Remove).unwrap());
+      assert_eq!(fs::read(&moved).unwrap(), original);
+      assert!(!desktop_record.exists());
+      assert!(!menu_link.exists());
+      fs::remove_file(moved).unwrap();
+      fs::remove_file(lock).unwrap();
       fs::remove_file(plain).unwrap();
       fs::remove_dir(programs).unwrap();
       fs::remove_dir(desktop).unwrap();
