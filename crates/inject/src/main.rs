@@ -1036,10 +1036,9 @@ mod windows {
    fn uninstall(local: &Path, home: &Path) {
       /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
       const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
-      let _ = crate::shortcuts::sync(
-         local,
-         &home.join("sunbird.exe"),
-         crate::shortcuts::Action::Remove,
+      let removed = matches!(
+         crate::shortcuts::sync(local, &home.join("sunbird.exe"), crate::shortcuts::Action::Remove),
+         Ok(true)
       );
       // SAFETY: both strings are NUL-terminated and outlive the call. A
       // value that isn't there is not an error worth reporting.
@@ -1050,14 +1049,22 @@ mod windows {
             wide("Sunbird").as_ptr(),
          );
       }
-      match fs::remove_dir_all(home) {
-         Err(err) if err.kind() != io::ErrorKind::NotFound => {
+      match (fs::remove_dir_all(home), removed) {
+         (Err(err), removed) if err.kind() != io::ErrorKind::NotFound => {
+            let shortcuts = if removed {
+               "The shortcuts are removed, but"
+            } else {
+               "Some shortcuts in the Start Menu or on the Desktop could not be removed, and"
+            };
             alert(&format!(
-               "The shortcuts are removed, but {} could not be deleted ({err}). Quit Discord and \
-                delete it.",
+               "{shortcuts} {} could not be deleted ({err}). Quit Discord and delete it.",
                home.display()
             ));
          },
+         (_, false) => alert(
+            "Sunbird is uninstalled, but some of its shortcuts in the Start Menu or on the \
+             Desktop could not be removed. Delete them by hand. Discord itself was not changed.",
+         ),
          _ => alert("Sunbird is uninstalled. Discord itself was not changed."),
       }
    }

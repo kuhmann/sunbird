@@ -28,6 +28,7 @@ use std::{
          MetadataExt as _,
          OpenOptionsExt as _,
       },
+      io::AsRawHandle as _,
    },
    path::{
       Path,
@@ -137,6 +138,24 @@ struct PropertyStore {
    get_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32,
    set_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32,
    commit:    unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+/// `BY_HANDLE_FILE_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct FileInformation {
+   _attributes: u32,
+   _times:      [u32; 6],
+   volume:      u32,
+   _size:       [u32; 2],
+   _links:      u32,
+   index_high:  u32,
+   index_low:   u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+   fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInformation) -> i32;
 }
 
 #[link(name = "shlwapi")]
@@ -378,28 +397,142 @@ fn rewrite(file: &mut File, bytes: &[u8]) -> io::Result<()> {
    file.sync_all()
 }
 
-/// Adds the identity to an existing standard shortcut, preserving its other properties.
-fn update(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
-   const BUFFER_LENGTH: u16 = 32768;
-   // A rename or delete can go ahead while this handle still refers to the
-   // original file. Denying write sharing keeps its contents stable.
+/// Opens a shortcut for an in-place write, or `None` when it is gone or a reparse point.
+/// A rename or delete can go ahead while the handle still refers to the original
+/// file. Denying write sharing keeps its contents stable.
+fn open_shortcut(path: &Path) -> io::Result<Option<File>> {
    let opened = OpenOptions::new()
       .read(true)
       .write(true)
       .share_mode(FILE_SHARE_DELETE)
       .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-      .open(shortcut);
-   let mut file = match opened {
+      .open(path);
+   let file = match opened {
+      Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+      other => other?,
+   };
+   Ok((!file.metadata()?.file_type().is_symlink()).then_some(file))
+}
+
+fn read_shortcut(file: &mut File) -> io::Result<Vec<u8>> {
+   let mut bytes = Vec::new();
+   file
+      .by_ref()
+      .take(u64::from(MAX_SHORTCUT_BYTES) + 1)
+      .read_to_end(&mut bytes)?;
+   Ok(bytes)
+}
+
+/// The volume and file index, which stay with a file through renames and in-place
+/// writes and change when it is deleted and created again.
+fn identity(file: &File) -> io::Result<(u32, u64)> {
+   let mut info = FileInformation::default();
+   // SAFETY: the handle stays open for the borrow of `file`, and `info` is a
+   // writable BY_HANDLE_FILE_INFORMATION.
+   if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+      return Err(io::Error::last_os_error());
+   }
+   Ok((info.volume, (u64::from(info.index_high) << 32) | u64::from(info.index_low)))
+}
+
+const RECOVERY_MAGIC: &[u8; 4] = b"SBR1";
+
+/// What a shortcut held before an in-place write, kept on disk until the write is durable.
+struct Recovery {
+   volume:      u32,
+   index:       u64,
+   updated_len: u32,
+   updated_crc: u32,
+   path:        PathBuf,
+   original:    Vec<u8>,
+}
+
+/// Writes and flushes the record before the shortcut is touched, so a record that fails
+/// its checksum after a crash means the shortcut was never written.
+fn save_recovery(
+   record: &Path,
+   shortcut: &Path,
+   file: &File,
+   original: &[u8],
+   updated: &[u8],
+) -> misstep::Result<()> {
+   let (volume, index) = identity(file)?;
+   let path: Vec<u16> = shortcut.as_os_str().encode_wide().collect();
+   let mut body = Vec::new();
+   body.extend_from_slice(&volume.to_le_bytes());
+   body.extend_from_slice(&index.to_le_bytes());
+   body.extend_from_slice(&u32::try_from(updated.len())?.to_le_bytes());
+   body.extend_from_slice(&crc32fast::hash(updated).to_le_bytes());
+   body.extend_from_slice(&u32::try_from(path.len())?.to_le_bytes());
+   body.extend(path.iter().flat_map(|unit| unit.to_le_bytes()));
+   body.extend_from_slice(original);
+   let mut out = File::create(record)?;
+   out.write_all(RECOVERY_MAGIC)?;
+   out.write_all(&crc32fast::hash(&body).to_le_bytes())?;
+   out.write_all(&body)?;
+   out.sync_all()?;
+   Ok(())
+}
+
+fn parse_recovery(bytes: &[u8]) -> Option<Recovery> {
+   let (magic, rest) = bytes.split_first_chunk::<4>()?;
+   let (crc, body) = rest.split_first_chunk::<4>()?;
+   if magic != RECOVERY_MAGIC || u32::from_le_bytes(*crc) != crc32fast::hash(body) {
+      return None;
+   }
+   let (volume, body) = body.split_first_chunk::<4>()?;
+   let (index, body) = body.split_first_chunk::<8>()?;
+   let (updated_len, body) = body.split_first_chunk::<4>()?;
+   let (updated_crc, body) = body.split_first_chunk::<4>()?;
+   let (units, body) = body.split_first_chunk::<4>()?;
+   let units = usize::try_from(u32::from_le_bytes(*units)).ok()?;
+   let (path, original) = body.split_at_checked(units.checked_mul(2)?)?;
+   let path: Vec<u16> = path
+      .chunks_exact(2)
+      .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+      .collect();
+   Some(Recovery {
+      volume:      u32::from_le_bytes(*volume),
+      index:       u64::from_le_bytes(*index),
+      updated_len: u32::from_le_bytes(*updated_len),
+      updated_crc: u32::from_le_bytes(*updated_crc),
+      path:        OsString::from_wide(&path).into(),
+      original:    original.to_vec(),
+   })
+}
+
+/// Settles a write an earlier start did not finish, leaving the shortcut with either
+/// its original or its updated bytes. Only the file the record names (same volume and
+/// file index) is restored, so a deleted shortcut stays deleted and a replacement is
+/// kept. Bytes that match neither version are treated as a torn write. The record stays
+/// when the restore fails, so the next start tries again.
+fn recover(record: &Path) -> misstep::Result<()> {
+   let bytes = match fs::read(record) {
       Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
       other => other?,
    };
-   if file.metadata()?.file_type().is_symlink() {
-      return Ok(());
+   if let Some(recovery) = parse_recovery(&bytes)
+      && let Some(mut file) = open_shortcut(&recovery.path)?
+      && identity(&file)? == (recovery.volume, recovery.index)
+   {
+      let current = read_shortcut(&mut file)?;
+      let finished = u32::try_from(current.len()).ok() == Some(recovery.updated_len)
+         && crc32fast::hash(&current) == recovery.updated_crc;
+      if !finished && current != recovery.original {
+         rewrite(&mut file, &recovery.original)?;
+      }
    }
-   let mut original = Vec::new();
-   (&mut file)
-      .take(u64::from(MAX_SHORTCUT_BYTES) + 1)
-      .read_to_end(&mut original)?;
+   fs::remove_file(record)?;
+   Ok(())
+}
+
+/// Adds the identity to an existing standard shortcut, preserving its other properties.
+fn update(shortcut: &Path, launcher: &Path, record: &Path) -> misstep::Result<()> {
+   const BUFFER_LENGTH: u16 = 32768;
+   let Some(mut file) = open_shortcut(shortcut)? else {
+      return Ok(());
+   };
+   let original = read_shortcut(&mut file)?;
    if original.len() > MAX_SHORTCUT_BYTES as usize {
       misstep::bail!("the shortcut exceeds the size limit");
    }
@@ -426,14 +559,19 @@ fn update(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
       // SAFETY: persist and output hold live IPersistStream and IStream interfaces.
       check(unsafe { (stream.save)(persist.0, output.0, 0) }, "Save shortcut stream")?;
       let bytes = stream_bytes(&output)?;
+      save_recovery(record, shortcut, &file, &original, &bytes)?;
       if let Err(write) = rewrite(&mut file, &bytes) {
          if let Err(restore) = rewrite(&mut file, &original) {
             misstep::bail!(
                "writing the shortcut failed ({write}), and restoring it failed ({restore})"
             );
          }
+         // A record left behind is harmless: the shortcut now holds its original bytes.
+         let _ = fs::remove_file(record);
          return Err(write.into());
       }
+      // If this fails, the next start finds the updated bytes and discards the record.
+      fs::remove_file(record)?;
    }
    Ok(())
 }
@@ -451,9 +589,13 @@ pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
    let log = launcher.with_file_name("shortcut-warnings.log");
    let marker = launcher.with_file_name("shortcut-app-id-v1");
    let result = (|| -> misstep::Result<()> {
+      let programs = known_folder(&FOLDER_PROGRAMS)?;
+      let desktop = known_folder(&FOLDER_DESKTOP)?;
       let metadata = launcher.metadata()?;
+      // The folders are part of the stamp, so a Start Menu or Desktop that Windows
+      // redirects later is scanned again.
       let stamp = format!(
-         "{}:{}:{}\n",
+         "{}:{}:{}\n{programs:?}\n{desktop:?}\n",
          metadata.creation_time(),
          metadata.last_write_time(),
          metadata.len(),
@@ -468,7 +610,7 @@ pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
          return Ok(());
       }
       let action = if copied { Action::Install } else { Action::Update };
-      if sync(local, launcher, action)? {
+      if sync_folders(local, launcher, &programs, &desktop, action)? {
          fs::write(&marker, stamp)?;
       }
       Ok(())
@@ -480,23 +622,39 @@ pub fn ensure(local: &Path, launcher: &Path, copied: bool) {
 
 /// The Start Menu and Desktop shortcuts, and a Start Menu one for access gate
 /// only, for when the runtime crashes on a Discord build it doesn't know yet.
+/// Returns `false` when a shortcut could not be handled; the log beside the
+/// launcher says which.
 pub fn sync(local: &Path, launcher: &Path, action: Action) -> misstep::Result<bool> {
    let programs = known_folder(&FOLDER_PROGRAMS)?;
    let desktop = known_folder(&FOLDER_DESKTOP)?;
-   let app = local.join(r"DiscordPhoenix\app");
-   let icon = crate::discord::client(&app).unwrap_or_else(|| app.join("Discord.exe"));
-   let log = launcher.with_file_name("shortcut-warnings.log");
-   sync_links(&programs, &desktop, launcher, &icon, &log, action)
+   sync_folders(local, launcher, &programs, &desktop, action)
 }
 
+fn sync_folders(
+   local: &Path,
+   launcher: &Path,
+   programs: &Path,
+   desktop: &Path,
+   action: Action,
+) -> misstep::Result<bool> {
+   let app = local.join(r"DiscordPhoenix\app");
+   let icon = crate::discord::client(&app).unwrap_or_else(|| app.join("Discord.exe"));
+   let Some(state) = launcher.parent() else {
+      misstep::bail!("the launcher has no folder");
+   };
+   sync_links(programs, desktop, launcher, &icon, state, action)
+}
+
+/// `state` is the launcher's folder, which holds the warnings log and the recovery records.
 fn sync_links(
    programs: &Path,
    desktop: &Path,
    launcher: &Path,
    icon: &Path,
-   log: &Path,
+   state: &Path,
    action: Action,
 ) -> misstep::Result<bool> {
+   let log = state.join("shortcut-warnings.log");
    let links = [
       (programs.join("Sunbird.lnk"), "", "Discord with Sunbird"),
       (desktop.join("Sunbird.lnk"), "", "Discord with Sunbird"),
@@ -507,10 +665,16 @@ fn sync_links(
       ),
    ];
    if matches!(action, Action::Remove) {
+      let mut complete = true;
       for (lnk, ..) in &links {
-         let _ = fs::remove_file(lnk);
+         if let Err(err) = fs::remove_file(lnk)
+            && err.kind() != io::ErrorKind::NotFound
+         {
+            complete = false;
+            let _ = log_warning(&log, "remove the shortcut", lnk, &err.into());
+         }
       }
-      return Ok(true);
+      return Ok(complete);
    }
    // SAFETY: the launcher's only thread, which never initializes COM another
    // way. It stays initialized until the process exits.
@@ -519,21 +683,25 @@ fn sync_links(
       "CoInitializeEx",
    )?;
    let mut complete = true;
-   for (lnk, args, description) in &links {
-      let create_missing = if matches!(action, Action::Install) {
-         lnk.try_exists().map(|exists| !exists)
-      } else {
-         Ok(false)
-      };
-      let result = match create_missing {
-         Ok(true) => create(lnk, launcher, args, description, icon),
-         Ok(false) if args.is_empty() => update(lnk, launcher),
-         Ok(false) => Ok(()),
-         Err(err) => Err(err.into()),
-      };
+   for (slot, (lnk, args, description)) in links.iter().enumerate() {
+      // A record that cannot be settled keeps its shortcut untouched until a later start.
+      let record = state.join(format!("shortcut-recovery-{slot}"));
+      let result = recover(&record).and_then(|()| {
+         let create_missing = if matches!(action, Action::Install) {
+            lnk.try_exists().map(|exists| !exists)
+         } else {
+            Ok(false)
+         };
+         match create_missing {
+            Ok(true) => create(lnk, launcher, args, description, icon),
+            Ok(false) if args.is_empty() => update(lnk, launcher, &record),
+            Ok(false) => Ok(()),
+            Err(err) => Err(err.into()),
+         }
+      });
       if let Err(err) = result {
          complete = false;
-         let _ = log_warning(log, "sync the shortcut", lnk, &err);
+         let _ = log_warning(&log, "sync the shortcut", lnk, &err);
       }
    }
    Ok(complete)
@@ -593,21 +761,40 @@ mod tests {
       id
    }
 
-   #[test]
-   fn installs_and_updates_shortcuts() {
-      let root = std::env::temp_dir().join(format!("sunbird-shortcuts-{}", std::process::id()));
+   /// A shortcut like the old installer's, without the Phoenix identity.
+   fn plain_link(path: &Path, target: &Path) {
+      let link = shell_link().unwrap();
+      // SAFETY: the shell link is live and the path is NUL-terminated.
+      check(
+         unsafe { (link.vtable::<ShellLink>().set_path)(link.0, wide(target).as_ptr()) },
+         "SetPath",
+      )
+      .unwrap();
+      save(&link.query(&IPERSIST_FILE).unwrap(), &wide(path)).unwrap();
+   }
+
+   /// A scratch Start Menu and Desktop, under a folder named for the test and process.
+   fn folders(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+      let root = std::env::temp_dir().join(format!("sunbird-{name}-{}", std::process::id()));
       let programs = root.join("Programs");
       let desktop = root.join("Desktop");
       fs::create_dir_all(&programs).unwrap();
       fs::create_dir_all(&desktop).unwrap();
+      (root, programs, desktop)
+   }
+
+   #[test]
+   fn installs_and_updates_shortcuts() {
+      let (root, programs, desktop) = folders("shortcuts");
       let launcher = std::env::current_exe().unwrap();
       let menu_link = programs.join("Sunbird.lnk");
       let desktop_link = desktop.join("Sunbird.lnk");
       let fallback = programs.join("Sunbird (access gate only).lnk");
       let log = root.join("shortcut-warnings.log");
       let expected = Some(OsString::from(PHOENIX_APP_ID));
+      let run = |action| sync_links(&programs, &desktop, &launcher, &launcher, &root, action);
 
-      let installed = sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Install);
+      let installed = run(Action::Install);
       assert!(installed.unwrap());
       assert_eq!(app_id(&menu_link), expected);
       assert_eq!(app_id(&desktop_link), expected);
@@ -620,38 +807,105 @@ mod tests {
       )
       .unwrap();
       assert_eq!(&args[..wide("--no-runtime").len()], wide("--no-runtime"));
+      drop(link);
       assert_eq!(app_id(&fallback), None);
 
       fs::remove_file(&desktop_link).unwrap();
       create(&desktop_link, &launcher, "--custom", "Custom shortcut", &launcher).unwrap();
-      assert!(sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Update).unwrap());
+      assert!(run(Action::Update).unwrap());
       assert_eq!(app_id(&desktop_link), None);
 
       // Simulate an old installer link and a desktop shortcut the user deleted.
       fs::remove_file(&menu_link).unwrap();
       fs::remove_file(&desktop_link).unwrap();
-      let link = shell_link().unwrap();
-      // SAFETY: the shell link is live and the path is NUL-terminated.
-      check(
-         unsafe { (link.vtable::<ShellLink>().set_path)(link.0, wide(&launcher).as_ptr()) },
-         "SetPath",
-      )
-      .unwrap();
-      save(&link.query(&IPERSIST_FILE).unwrap(), &wide(&menu_link)).unwrap();
-      drop(link);
+      plain_link(&menu_link, &launcher);
       assert_eq!(app_id(&menu_link), None);
       let locked = OpenOptions::new().read(true).share_mode(0).open(&menu_link).unwrap();
-      let failed = sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Update);
+      let failed = run(Action::Update);
       assert!(!failed.unwrap());
       assert!(fs::read_to_string(&log).unwrap().contains("Sunbird.lnk"));
       drop(locked);
-      assert!(sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Update).unwrap());
+      assert!(run(Action::Update).unwrap());
       assert_eq!(app_id(&menu_link), expected);
       assert!(!desktop_link.exists());
       assert_eq!(app_id(&fallback), None);
 
-      assert!(sync_links(&programs, &desktop, &launcher, &launcher, &log, Action::Remove).unwrap());
+      // Removal reports a locked shortcut and still removes the others.
+      let locked = OpenOptions::new().read(true).share_mode(0).open(&menu_link).unwrap();
+      let failed = run(Action::Remove);
+      assert!(!failed.unwrap());
+      assert!(fs::read_to_string(&log).unwrap().contains("remove the shortcut"));
+      assert!(!fallback.exists());
+      drop(locked);
+      assert!(run(Action::Remove).unwrap());
+      assert!(!menu_link.exists());
       fs::remove_file(log).unwrap();
+      fs::remove_dir(programs).unwrap();
+      fs::remove_dir(desktop).unwrap();
+      fs::remove_dir(root).unwrap();
+   }
+
+   #[test]
+   fn recovers_interrupted_writes() {
+      let (root, programs, desktop) = folders("recovery");
+      let launcher = std::env::current_exe().unwrap();
+      let menu_link = programs.join("Sunbird.lnk");
+      let desktop_link = desktop.join("Sunbird.lnk");
+      let menu_record = root.join("shortcut-recovery-0");
+      let desktop_record = root.join("shortcut-recovery-1");
+      let expected = Some(OsString::from(PHOENIX_APP_ID));
+      let run = |action| sync_links(&programs, &desktop, &launcher, &launcher, &root, action);
+      // Installing first also initializes COM on this thread.
+      assert!(run(Action::Install).unwrap());
+      let plain = root.join("plain.lnk");
+      plain_link(&plain, &launcher);
+      let original = fs::read(&plain).unwrap();
+
+      // A write torn by a crash is restored from its record, then migrated again.
+      fs::remove_file(&menu_link).unwrap();
+      fs::copy(&plain, &menu_link).unwrap();
+      let mut file = open_shortcut(&menu_link).unwrap().unwrap();
+      save_recovery(&menu_record, &menu_link, &file, &original, b"updated").unwrap();
+      rewrite(&mut file, &original[..original.len() / 2]).unwrap();
+      drop(file);
+      assert!(run(Action::Update).unwrap());
+      assert_eq!(app_id(&menu_link), expected);
+      assert!(!menu_record.exists());
+
+      // A record that fails its checksum was never followed by a write, so it is dropped.
+      let migrated = fs::read(&menu_link).unwrap();
+      let file = open_shortcut(&menu_link).unwrap().unwrap();
+      save_recovery(&menu_record, &menu_link, &file, &original, b"updated").unwrap();
+      drop(file);
+      let mut torn = fs::read(&menu_record).unwrap();
+      *torn.last_mut().unwrap() ^= 0xFF;
+      fs::write(&menu_record, torn).unwrap();
+      recover(&menu_record).unwrap();
+      assert_eq!(fs::read(&menu_link).unwrap(), migrated);
+      assert!(!menu_record.exists());
+
+      // A shortcut replaced after the crash is a different file and is kept.
+      let file = open_shortcut(&menu_link).unwrap().unwrap();
+      save_recovery(&menu_record, &menu_link, &file, &original, b"updated").unwrap();
+      drop(file);
+      fs::remove_file(&menu_link).unwrap();
+      create(&menu_link, &launcher, "--custom", "Custom shortcut", &launcher).unwrap();
+      let replacement = fs::read(&menu_link).unwrap();
+      assert!(run(Action::Update).unwrap());
+      assert_eq!(fs::read(&menu_link).unwrap(), replacement);
+      assert!(!menu_record.exists());
+
+      // A shortcut deleted after the crash stays deleted.
+      let file = open_shortcut(&desktop_link).unwrap().unwrap();
+      save_recovery(&desktop_record, &desktop_link, &file, &original, b"updated").unwrap();
+      drop(file);
+      fs::remove_file(&desktop_link).unwrap();
+      assert!(run(Action::Update).unwrap());
+      assert!(!desktop_link.exists());
+      assert!(!desktop_record.exists());
+
+      assert!(run(Action::Remove).unwrap());
+      fs::remove_file(plain).unwrap();
       fs::remove_dir(programs).unwrap();
       fs::remove_dir(desktop).unwrap();
       fs::remove_dir(root).unwrap();
