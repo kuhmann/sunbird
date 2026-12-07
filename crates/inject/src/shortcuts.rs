@@ -112,6 +112,11 @@ struct PropertyStore {
    commit:    unsafe extern "system" fn(*mut c_void) -> i32,
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+   fn OutputDebugStringW(message: *const u16);
+}
+
 #[link(name = "ole32")]
 unsafe extern "system" {
    fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
@@ -173,6 +178,15 @@ fn check(result: i32, call: &str) -> misstep::Result<()> {
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+fn warn(operation: &str, shortcut: &Path, err: &misstep::Report) {
+   let message = wide(format!(
+      "Sunbird warning: could not {operation} for {}: {err}\n",
+      shortcut.display(),
+   ));
+   // SAFETY: the NUL-terminated message stays live for the call.
+   unsafe { OutputDebugStringW(message.as_ptr()) };
 }
 
 /// A known folder's path, which follows a OneDrive-redirected desktop.
@@ -280,8 +294,8 @@ fn create(
          "SetIconLocation",
       )?;
    }
-   if group_with_phoenix {
-      let _ = set_app_id(&link);
+   if group_with_phoenix && let Err(err) = set_app_id(&link) {
+      warn("set the taskbar app ID", shortcut, &err);
    }
    save(&link.query(&IPERSIST_FILE)?, &wide(shortcut))
 }
@@ -362,8 +376,8 @@ fn sync_links(
    )?;
    for (lnk, args, description) in &links {
       if lnk.exists() {
-         if args.is_empty() {
-            let _ = update(lnk, launcher);
+         if args.is_empty() && let Err(err) = update(lnk, launcher) {
+            warn("migrate the shortcut", lnk, &err);
          }
       } else if matches!(action, Action::Install) {
          create(lnk, launcher, args, description, icon)?;
