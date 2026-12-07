@@ -806,9 +806,16 @@ mod windows {
          fs::copy(&me, &launcher).with_context(|| {
             format!("Sunbird couldn't install itself into {}.", home.display())
          })?;
-         // Missing shortcuts never stop Discord from starting, and a shortcut
-         // the user deleted stays deleted until they run the installer again.
-         let _ = crate::shortcuts::sync(local, &launcher, false);
+      }
+      // An update can repair existing shortcuts without recreating a deleted one.
+      // Shortcut errors never prevent Discord from starting.
+      if copied || self_updated {
+         let action = if copied {
+            crate::shortcuts::Action::Install
+         } else {
+            crate::shortcuts::Action::Update
+         };
+         let _ = crate::shortcuts::sync(local, &launcher, action);
       }
       let dll = home.join("phoenix.dll");
       let auto = auto_update(local);
@@ -1038,7 +1045,11 @@ mod windows {
    fn uninstall(local: &Path, home: &Path) {
       /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
       const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
-      let _ = crate::shortcuts::sync(local, &home.join("sunbird.exe"), true);
+      let _ = crate::shortcuts::sync(
+         local,
+         &home.join("sunbird.exe"),
+         crate::shortcuts::Action::Remove,
+      );
       // SAFETY: both strings are NUL-terminated and outlive the call. A
       // value that isn't there is not an error worth reporting.
       unsafe {
